@@ -1,0 +1,13 @@
+{
+  "protocol":"rpen-mod",
+  "api":1,
+  "id":"rpen-script",
+  "name":"谱面脚本",
+  "version":"1.3.0",
+  "author":"Moyukanade",
+  "description":"用脚本组合谱面操作，保存常用流程并通过快捷键执行。支持参数、函数、事件批量编辑、噪域与简单积木，执行结果可一次撤销。",
+  "entry":"main.mjs",
+  "settings":{
+    "show-shortcut-hint":{"type":"boolean","default":true,"label":"显示快捷键提示","description":"在执行按钮旁显示快捷键文字。关闭后将空间让给当前装备脚本名，不影响快捷键和悬停提示。"}
+  }
+}
