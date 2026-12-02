@@ -141,12 +141,12 @@ export function installEquippedRunner(api,{getLibrary,getScripts,onOpenEditor,on
       const plan=await executePlan(script.source,params,snapshot,{signal:abort.signal,onProgress:value=>{if(!abort.signal.aborted)status.textContent='计算中… '+JSON.stringify(value);}});
       const verify=()=>{if(abort.signal.aborted)throw Error('已取消执行');ensureCurrent();if(!executionIsCurrent(e,snapshot))throw Error('谱面、选区或视图已变化，请重新运行');};
       verify();
-      if(plan.summary.addedLines>=64||plan.summary.addedEvents>=1000||plan.summary.movedNotes>=256){
-        if(!globalThis.confirm?.('本次脚本将大量新增或移动对象，确定执行？')){api.notify('已取消执行，未修改谱面','warning');return;}
+      if(plan.summary.addedLines>=64||plan.summary.addedEvents>=1000||plan.summary.movedNotes>=256||plan.summary.removedEvents>=256||plan.summary.removedNoiseAreas>=32){
+        if(!globalThis.confirm?.('本次脚本将批量新增、移动或删除对象，确定执行？')){api.notify('已取消执行，未修改谱面','warning');return;}
       }
-      verify();applyPlan(e,plan);api.notify('脚本已执行，可撤销','success');
+      verify();const pending=applyPlan(e,plan,()=>{status.textContent='已发送，等待协作服务器确认（此时不可取消）…';actions.hidden=true;});const applied=pending?.then?await pending:pending;if(!disposed)api.notify(applied?'脚本已执行，可撤销':'脚本未产生谱面改动，没有新的撤销记录',applied?'success':'info');
       if(plan.warnings?.length)api.notify(plan.warnings.join('\n'),'warning');
-    }catch(error){if(!disposed)api.notify(humanError(error)+'；未提交任何修改','warning');}
+    }catch(error){if(!disposed)api.notify(humanError(error)+(snapshot.collaboration?.active?'':'；未提交任何修改'),'warning');}
     finally{if(modal===d)close();if(running===abort)running=null;sync();}
   }
  function blocked(event){return disposed||event.isComposing||event.keyCode===229||event.repeat||isTextEntry(event.target)||e.interactionBusy||e.batchControls?.active||e.timeline?.drag||e.timeline?.eventInteraction?.drag||e.session?.liveEventEdit||e.playback?.pending||running||modal?.open||doc.querySelector('dialog[open]');}

@@ -7,7 +7,7 @@ import { installEquippedRunner } from './equipped.mjs';
 import { authorPosition, captureRunPosition } from './position.mjs';
 import { attachWorkbenchWindow } from './workbench-window.mjs';
 import { installNativeScriptAI } from './native-ai.mjs';
-import { captureAll, computePlan, executionIsCurrent, parameterText } from './execution.mjs';
+import { captureAll, computePlan, executionIsCurrent, parameterText, commitChartScript } from './execution.mjs';
 export { parameterText } from './execution.mjs';
 
 export const LIBRARY_LIMITS = Object.freeze({count:30,source:65536,total:524288});
@@ -36,7 +36,7 @@ export function plainSelection(session,capture=captureSelection){const s=capture
   focus:s.focus,lineIndex:s.lineIndex,eventLayer:s.eventLayer,
 };}
 export function resultIsCurrent(result,current){return Boolean(result&&result.session===current.session&&result.original===current.original&&result.view===current.view&&result.source===current.source&&result.name===current.name&&result.params===current.params&&result.selection===current.selection&&result.context===current.context);}
-const largePlan=summary=>summary.addedLines>=64||summary.addedEvents>=1000||summary.movedNotes>=256;
+const largePlan=summary=>summary.addedLines>=64||summary.addedEvents>=1000||summary.movedNotes>=256||summary.removedEvents>=256||summary.removedNoiseAreas>=32;
 const errorText=error=>`${error?.line?`第${error.line}行${error.column?` 第${error.column}列`:''}：`:''}${error?.message||String(error)}`;
 const summaryRows=[
   ['addedLines','新增判定线'],['addedEventLayers','新增普通事件层'],['addedEvents','新增事件'],['editedEvents','编辑事件'],['removedEvents','移除事件'],['editedControls','编辑距离控制曲线'],
@@ -116,6 +116,7 @@ export function activate(api){
       const lineHeight=Number.parseFloat(doc.defaultView?.getComputedStyle?.(code)?.lineHeight)||21;
       code.scrollTop=Math.max(0,index*lineHeight-(code.clientHeight||0)/3);syncScroll();updateCaret();
     });
+    const jumpBlock=button('定位积木',errorRow,()=>{if(!location?.blockPath||!active)return;getBlocks();setView('blocks');active.blocks.locateBlock?.(location.blockPath);});jumpBlock.hidden=true;
     problems.append(noProblems,errorRow);footer.append(outHead,output,problems);
     const info=part('div','info'),caret=part('span','caret'),selectionInfo=part('span','selection');info.append(caret,selectionInfo,part('span','grow'),el('span','ChartScript · UTF‑8'));
     page.append(title,tools,fileRow,tabstrip,grid,footer,info);doc.body.append(page);
@@ -130,7 +131,8 @@ export function activate(api){
       if(!alive)return;
       const {line,column}=error??{};
       location=Number.isInteger(line)&&line>0&&Number.isInteger(column)&&column>0?{line,column}:null;
-      errors.textContent=errorText(error);jump.hidden=!location;errorRow.hidden=false;noProblems.hidden=true;setOutput('problems');
+      if(location&&active?.generated===code.value){const marker=code.value.split('\n').slice(0,line).findLast(text=>text.trimStart().startsWith('// block '));if(marker)try{location.blockPath=JSON.parse(marker.trimStart().slice(9));}catch{}}
+      errors.textContent=errorText(error);jump.hidden=!location;jumpBlock.hidden=!location?.blockPath;errorRow.hidden=false;noProblems.hidden=true;setOutput('problems');
     }
     function clearPlan(){plan.replaceChildren();}
     function showPlan(finished,heading){
@@ -341,7 +343,7 @@ export function activate(api){
       const mode=commit?'执行':'试运行';invalidate(`准备${mode}…`);setOutput('output');
       const token=generation,d=active,source=code.value,controller=new AbortController();job=controller;refreshControls();
       const valid=()=>alive&&state==='open'&&active===d&&token===generation&&!controller.signal.aborted&&code.value===source;
-      let picked;
+      let picked,sent=false;
       try{
         const {program,values}=check();
         const baseline=captureRunPosition(e,program),position=authorPosition(program,e);
@@ -367,12 +369,14 @@ export function activate(api){
           result={snapshot,current}; // A preview retains neither a plan nor its writable chart.
           showPlan(finished,'试运行摘要（未修改谱面）');status.textContent='试运行完成，未修改谱面；正式执行将重新计算。';return;
         }
-        if(largePlan(finished.summary)&&typeof globalThis.confirm==='function'&&!globalThis.confirm('本次脚本将大量新增或移动对象，确定执行？')){
+        if(largePlan(finished.summary)&&typeof globalThis.confirm==='function'&&!globalThis.confirm('本次脚本将批量新增、移动或删除对象，确定执行？')){
           status.textContent='已取消执行，未修改谱面';return;
         }
-        ensureCurrent();e.commit('脚本：'+d.name,finished.chart);
-        showPlan(finished,'执行摘要');status.textContent='执行成功，可在编辑器撤销。';api.notify('脚本已执行，可撤销','success');
-      }catch(error){if(valid()){showError(error);status.textContent='未提交任何修改';}}
+        ensureCurrent();const pending=commitChartScript(e,captured,finished.chart,'脚本：'+d.name,()=>{sent=true;status.textContent='已发送，等待协作服务器确认（此时不可取消）…';cancel.hidden=true;});
+        const applied=pending?.then?await pending:pending;
+        if(valid()){showPlan(finished,'执行摘要');status.textContent=applied?'执行成功，可在编辑器撤销。':'脚本未产生谱面改动，没有新的撤销记录。';}
+        if(applied&&alive)api.notify('脚本已执行，可撤销','success');
+      }catch(error){if(valid()){showError(error);status.textContent=sent?'协作未确认成功，请查看问题详情':'未提交任何修改';}}
       finally{if(alive&&token===generation){job=null;refreshControls();}}
     }
 
@@ -381,10 +385,10 @@ export function activate(api){
       if(!d.blocks){
         d.blocks=renderBlocks(doc,source=>{
           if(active!==d||page.hidden)return;
-          const replace=()=>{if(active!==d)return;code.value=source;code.oninput();setView('code');code.focus();};
+          const replace=()=>{if(active!==d)return;code.value=source;code.oninput();d.generated=source;setView('code');code.focus();};
           if(!code.value.trim()){replace();return;}
           showDialog('覆盖代码？','从积木生成将覆盖当前标签的代码。',({actions,close})=>button('覆盖',actions,()=>{close(false);replace();}));
-        },{initial:d.project,onChange:project=>{d.project=project;renderTab(d);}});middle.append(d.blocks);
+        },{initial:d.project,onChange:project=>{d.project=project;d.generated=null;renderTab(d);clearError();}});middle.append(d.blocks);
       }
       return d.blocks;
     }

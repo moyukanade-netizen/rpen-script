@@ -4,7 +4,7 @@ import { easing } from '@rpen/core/easing.mjs';
 import { TempoMap } from '@rpen/core/tempo.mjs';
 import { EventTrack } from '@rpen/core/events.mjs';
 import { createNoiseArea as hostCreateNoiseArea, createNoiseEvent, validateNoiseArea, NOISE_TRACKS, NOISE_VERSION, noiseHasAnchor } from '@rpen/core/noise-areas.mjs';
-import { noiseLayers as hostNoiseLayers, noiseLayerId, validateNoiseLayers, NOISE_LAYER_VERSION } from '@rpen/core/noise-skin.mjs';
+import { noiseLayers as hostNoiseLayers, noiseLayerId, validateNoiseLayers, NOISE_LAYER_VERSION, switchNoiseSkin, updateNoiseSkinSettings } from '@rpen/core/noise-skin.mjs';
 import { trajectoryHasRotation } from '@rpen/core/curve-trajectory.mjs';
 import { compileBatchScript } from '@rpen/core/batch-script.mjs';
 import { shaderIdentity, shaderLine, shaderTypeFields } from '@rpen/core/shader-events.mjs';
@@ -60,6 +60,7 @@ function normalizedBeat(n, d) {
   return Object.freeze({ kind: 'beat', n: Number(n), d: Number(d) });
 }
 const add = (a, b) => normalizedBeat(BigInt(a.n) * BigInt(b.d) + BigInt(b.n) * BigInt(a.d), BigInt(a.d) * BigInt(b.d));
+const subtract = (a,b) => add(a,{n:-b.n,d:b.d});
 const multiply = (a, n) => normalizedBeat(BigInt(a.n) * BigInt(n), BigInt(a.d));
 function time(value) {
   const r = beat(value), n = BigInt(r.n), d = BigInt(r.d), rem = (n % d + d) % d;
@@ -364,7 +365,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     summary.editedEvents += Math.min(removed.length, inserted.length);
     summary.addedEvents += Math.max(0, inserted.length - removed.length);
     summary.removedEvents += Math.max(0, removed.length - inserted.length);
-    check();
+    check();return readEventRef({line,type,layer:layerNumber,event});
   }
   const paintRoots = () => [[working, 'effects'], [working, 'shaderEvents'], [working.META, 'effects']];
   function paintEntries(line) {
@@ -422,7 +423,123 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     const line = lineAt(entry.lineIndex), entries = specialEntries(line, entry.type), selected = entries[entry.index];
     if (selected) selectedSpecial.set(entry, { line, ...selected });
   }
+  function uniformName(name){return typeof name==='string'&&/^[A-Za-z_]\w{0,63}$/.test(name)&&!['constructor','prototype','__proto__'].includes(name);}
+  function uniformValue(value,dimensions=[2,3,4],allowBool=true){
+    if(Array.isArray(value)){if(!dimensions.includes(value.length)||![...value].every(Number.isFinite))fail('Invalid uniform vector');return [...value];}
+    return allowBool&&typeof value==='boolean'?Number(value):numeric(value);
+  }
+  function readUniforms(pairs,dimensions,allowBool){
+    if(!Array.isArray(pairs)||pairs.length>64)fail('Expected at most 64 uniform pairs');
+    const entries={};for(const pair of pairs){
+      if(!Array.isArray(pair)||pair.length!==2||!uniformName(pair[0])||Object.hasOwn(entries,pair[0]))fail('Invalid or duplicate uniform name');
+      entries[pair[0]]=uniformValue(pair[1],dimensions,allowBool);
+    }return entries;
+  }
+  function eventAddress(ref) {
+    const special = records.get(ref);
+    if (special?.kind === 'specialEvent' || special?.kind === 'interval') {
+      if (special.area && !areas.includes(special.area)) fail('Stale noise area reference');
+      if (!special.owner[special.key]?.includes(special.event)) fail('Stale event reference');
+      return { ...special, ref };
+    }
+    const entry = liveEvent(ref);
+    if (entry.detached) fail('Detached event cannot be changed');
+    return { ...entry, owner: entry.area ?? entry.line.eventLayers[entry.layer], key: entry.type, ref };
+  }
+  function intervalRef(area,event) {
+    return handle('interval',{owner:area,key:'activeIntervals',event,area},{area:areaRef(area),channel:'Activation',startTime:beat(event.startTime),endTime:beat(event.endTime),readyFlash:event.readyFlash??0});
+  }
+  function changeEvents(refs, transform, checkOverlap=false) {
+    check(); if (!Array.isArray(refs) || refs.length > limits.maxEvents) fail('Expected bounded event reference array');
+    const groups=new Map(), seen=new Set(), noise=new Map(), output=[];
+    for (const ref of refs) {
+      checkRuntime(); const address=eventAddress(ref), {owner,key,event,area}=address;
+      if (seen.has(event)) fail('Duplicate event reference'); seen.add(event);
+      let group=groups.get(owner);if(!group)groups.set(owner,group=new Map());
+      if(!group.has(key))group.set(key,new Map());
+      const next=transform(address,clone(event));group.get(key).set(event,next);
+      if(area&&!noise.has(area))noise.set(area,{...area});
+      output.push({address,next});
+    }
+    const prepared=[];
+    for(const [owner,tracks] of groups)for(const [key,changes] of tracks){
+      const items=owner[key].flatMap(e=>!changes.has(e)?[e]:changes.get(e)?[changes.get(e)]:[]);
+      if(noise.has(owner))noise.get(owner)[key]=items;
+      prepared.push({owner,key,items});
+    }
+    for(const candidate of noise.values())validateNoiseArea(candidate);
+    const patches=new Map();for(const {owner,key,items} of prepared){if(!patches.has(owner))patches.set(owner,{});patches.get(owner)[key]=items;}
+    for(const line of lines){
+      const tracks=[...(line.eventLayers??[]),line.extended].filter(Boolean);
+      if(!tracks.some(owner=>patches.has(owner)))continue;
+      for(const owner of tracks)for(const key of Object.keys(patches.get(owner)??{})){
+        if(key==='paintEvents'||!checkOverlap)continue;
+        const sorted=[...patches.get(owner)[key]].filter(e=>!e.inst&&compare(beat(e.startTime),beat(e.endTime))<0).sort((a,b)=>compare(beat(a.startTime),beat(b.startTime)));
+        for(let i=1;i<sorted.length;i++)if(compare(beat(sorted[i-1].endTime),beat(sorted[i].startTime))>0)fail('Event change would overlap another event');
+      }
+      assertChart({...working,judgeLineList:[{...line,eventLayers:(line.eventLayers??[]).map(layer=>patches.has(layer)?{...layer,...patches.get(layer)}:layer),extended:patches.has(line.extended)?{...line.extended,...patches.get(line.extended)}:line.extended}]});
+    }
+    check();for(const {owner,key,items} of prepared)owner[key]=items;
+    const removed=output.filter(e=>!e.next).length;eventCount-=removed;summary.removedEvents+=removed;summary.editedEvents+=output.length-removed;
+    if(noise.size)noiseVersion();
+    return output.flatMap(({address:a,next})=>!next?[]:a.kind==='interval'?[intervalRef(a.area,next)]:a.kind==='specialEvent'?[specialRef(resolve(a.ref.line,'line').line,a.ref.type,{owner:a.owner,key:a.key,event:next})]:[readEventRef({...a,event:next})]);
+  }
+  function retime(refs,start,end){
+    return changeEvents(refs,(a,event)=>{
+      const first=start===undefined?a.ref.startTime:beat(start),last=end===undefined?a.ref.endTime:beat(end);
+      if(compare(first,last)>0||(!event.inst&&compare(first,last)===0))fail('Invalid event interval');
+      if(a.ref.channel==='Paint'){
+        const delta=subtract(first,a.ref.startTime);
+        for(const [key,track] of Object.entries(event.vars??{}))if(Array.isArray(track)&&track[0]&&typeof track[0]==='object'){
+          event.vars[key]=track.map(segment=>{
+            const toBeat=v=>beat(Array.isArray(v)?v:fromNumber(numeric(v)));
+            const x=add(toBeat(segment.startTime),delta),y=add(toBeat(segment.endTime),delta);
+            if(compare(x,first)<0||compare(y,last)>0)fail('Shader uniform track would lie outside paint interval');
+            return {...segment,startTime:time(x),endTime:time(y)};
+          });
+        }
+        if(event.startTime){event.startTime=time(first);event.endTime=time(last);}else{event.start=time(first);event.end=time(last);}
+      }else if(a.key==='paintEvents'||a.kind==='specialEvent'&&!event.startTime){if(event.startTime){event.startTime=time(first);event.endTime=time(last);}else{event.start=time(first);event.end=time(last);}}
+      else {event.startTime=time(first);event.endTime=time(last);}
+      return event;
+    },true);
+  }
   const chartAPI = {
+    beatToSeconds(value){check();return tempo.seconds(valueOf(value));},
+    secondsToBeat(value){check();return beat(fromNumber(tempo.beat(numeric(value))));},
+    bpmAt(value){check();const q=valueOf(value),point=tempo.points.findLast(p=>p.beat<=q)??tempo.points[0];return 60/point.secondsPerBeat;},
+    chartOffset(){check();return numeric(working.META.offset??0)/1000;},
+    eventsIn(refs,start,end,mode='Overlap'){
+      check();if(!Array.isArray(refs)||refs.length>limits.maxEvents||!['Overlap','Inside','Start','End'].includes(mode))fail('Invalid event range query');
+      const a=beat(start),b=beat(end);if(compare(a,b)>0)fail('Invalid event query interval');
+      const inside=t=>compare(t,a)>=0&&compare(t,b)<=0;
+      return refs.filter(ref=>{checkRuntime();eventAddress(ref);const x=ref.startTime,y=ref.endTime;return mode==='Inside'?inside(x)&&inside(y):mode==='Start'?inside(x):mode==='End'?inside(y):compare(x,b)<=0&&compare(y,a)>=0;});
+    },
+    setEventTime(refs,start,end){return retime(refs,start,end);},
+    setEventStartTime(refs,start){return retime(refs,start,undefined);},
+    setEventEndTime(refs,end){return retime(refs,undefined,end);},
+    removeEvents(refs){changeEvents(refs,()=>null);},
+    setEventValues(refs,from,to){return changeEvents(refs,(a,event)=>{
+      if(a.kind==='interval'||a.ref.channel==='Paint')fail('This track has no endpoints');
+      event.start=specialValue(a.key,from);event.end=specialValue(a.key,to);
+      if(event.inst)event.end=clone(event.start);return event;
+    });},
+    setEventEasing(refs,curve,left=0,right=1){
+      if(!Number.isInteger(curve)||curve<1||curve>29||!Number.isFinite(left)||!Number.isFinite(right)||left<0||right>1||left>=right)fail('Invalid event easing');
+      return changeEvents(refs,(a,event)=>{if(a.kind==='interval'||a.ref.channel==='Paint')fail('This track has no numeric easing');if(event.trajectory)fail('Trajectory uses its own easing');clearCurve(event);return {...event,inst:a.event.inst??0,linkgroup:a.event.linkgroup??0,easingType:curve,easingLeft:left,easingRight:right};});
+    },
+    setEventFlags(refs,linkGroup,instant){
+      if(!Number.isSafeInteger(linkGroup)||linkGroup<0||typeof instant!=='boolean')fail('Expected nonnegative link group and Bool instant');
+      return changeEvents(refs,(a,e)=>{if(a.area||a.ref.channel==='Paint')fail('This track has no event flags');if(instant&&e.trajectory)fail('Trajectory cannot be instant');e.linkgroup=linkGroup;e.inst=Number(instant);if(instant)e.end=clone(e.start);return e;});
+    },
+    clearLineEvents(line,layer,channel){
+      check();const refs=layer==='Special'?chartAPI.specialEvents(line,channel):chartAPI.events(line,channel,layer);
+      chartAPI.removeEvents(refs);return refs.length;
+    },
+    clearNoiseTrack(area,channel){const refs=channel==='Activation'?chartAPI.noiseIntervals(area):chartAPI.noiseEvents(area,channel);chartAPI.removeEvents(refs);return refs.length;},
+    noiseIntervals(ref){check();const area=liveArea(ref);return (area.activeIntervals??[]).map(event=>intervalRef(area,event));},
+    selectedNoiseIntervals(){check();return selectedNoiseEntries.filter(e=>e.type==='activeIntervals').map(({area,event})=>{if(!area.activeIntervals?.includes(event))fail('Stale activation interval reference');return intervalRef(area,event);});},
+    setNoiseReadyFlash(refs,seconds){if(numeric(seconds)<0)fail('Ready flash cannot be negative');return changeEvents(refs,(a,e)=>{if(a.kind!=='interval')fail('Expected activation interval');e.readyFlash=seconds;return e;});},
     noiseAreas() { check(); return areas.map(areaRef); },
     selectedNoiseAreas() { check(); return selectedAreas.map(area => { liveArea(areaRef(area)); return areaRef(area); }); },
     createNoiseArea(name, start, duration, left, bottom, right, top, layerId = 'default') {
@@ -469,6 +586,29 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
       summary.addedNoiseLayers++; noiseVersion();
       return id;
     },
+    noiseLayerInfo(id){check();noiseLayer(id);return immutable(clone(hostNoiseLayers(working).find(l=>l.id===id)));},
+    renameNoiseLayer(id,name){
+      check();noiseLayer(id);lineName(name);if(!name.trim())fail('Noise layer name cannot be blank');
+      const next=hostNoiseLayers(working).map(l=>l.id===id?{...l,name}:l);
+      validateNoiseLayers({...working,noiseAreaLayers:next});working.noiseAreaLayers=next;noiseVersion();
+    },
+    setNoiseLayerSkin(id,skin,parameters=[],channel='normal'){
+      check();noiseLayer(id);
+      if(typeof skin!=='string'||(skin!==''&&!/^shader\/[A-Za-z0-9_ .\-\p{L}]+$/u.test(skin))||['shader/.','shader/..'].includes(skin))fail('Expected a chart asset such as shader/skin');
+      if(!['normal','low'].includes(channel))fail('Invalid noise skin channel');
+      const params=readUniforms(parameters,[2,4],false);
+      const next=hostNoiseLayers(working).map(l=>l.id!==id?l:updateNoiseSkinSettings(l.skin===skin?l:switchNoiseSkin(l,skin),{parameters:params,channel}));
+      validateNoiseLayers({...working,noiseAreaLayers:next});working.noiseAreaLayers=next;noiseVersion();
+    },
+    removeNoiseLayer(id,replacement){
+      check();noiseLayer(id);if(id==='default')fail('Cannot remove default noise layer');
+      const before=hostNoiseLayers(working),affected=areas.filter(a=>noiseLayerId(a)===id);
+      if(replacement!==undefined&&noiseLayer(replacement)===id)fail('Replacement must be a different layer');
+      if(affected.length&&replacement===undefined)fail('Noise layer is in use; supply a replacement layer');
+      const next=before.filter(l=>l.id!==id),set=new Set(affected);
+      validateNoiseLayers({...working,noiseAreaLayers:next,blockAreaList:areas.map(a=>set.has(a)?{...a,layerId:replacement}:a)});
+      for(const a of affected)a.layerId=replacement;working.noiseAreaLayers=next;noiseVersion();
+    },
     setNoiseLayer(ref, id) { check(); updateArea(liveArea(ref), { layerId: noiseLayer(id) }); },
     noiseActivate(ref, start, duration, readyFlash = 0) {
       check(); const area = liveArea(ref), lifetime = noiseLifetime(start, duration);
@@ -476,7 +616,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
       // Append, never truncate existing activation/disabled gaps; native validation rejects overlap.
       const event = { startTime: lifetime.appearTime, endTime: lifetime.disappearTime, readyFlash };
       const plan = [...(area.activeIntervals ?? []), event].sort((a, b) => compare(beat(a.startTime), beat(b.startTime)));
-      noiseTrackPlan(area, 'activeIntervals', plan);
+      noiseTrackPlan(area, 'activeIntervals', plan);return intervalRef(area,event);
     },
     noiseEvent(ref, channel, start, duration, from, to, curve = 1, anchorX, anchorY) {
       check(); const area = liveArea(ref), type = noiseChannelType(channel), lifetime = noiseLifetime(start, duration);
@@ -579,7 +719,9 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     },
     paint(line, start, duration, shader, global = false, order = 0, uniforms = []) {
       check(); const target = resolve(line, 'line').line, [first, last] = specialInterval(start, duration);
-      if (typeof shader !== 'string' || shader.length > 256 || !/^[A-Za-z0-9_-]+$/.test(shader) || !canonicalShaderName(shader)) fail('Expected a built-in shader name');
+      const builtin=typeof shader==='string'&&/^[A-Za-z0-9_-]+$/.test(shader)&&canonicalShaderName(shader);
+      const asset=typeof shader==='string'&&shader.length<=256&&!/[\\:\u0000-\u001f?#%]/.test(shader)&&/\.(?:glsl|frag)$/i.test(shader)&&shader.split('/').every(part=>part&&part!=='.'&&part!=='..');
+      if(!builtin&&!asset)fail('Expected a built-in shader name or chart asset path');
       if (typeof global !== 'boolean' || !Number.isSafeInteger(order)) fail('Expected Bool global and Int order');
       if (!Array.isArray(uniforms) || uniforms.length > 64) fail('Expected at most 64 shader uniform pairs');
       const vars = {};
@@ -592,10 +734,32 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
         } else vars[pair[0]] = typeof value === 'boolean' ? Number(value) : numeric(value);
       }
       if (eventCount + 1 > limits.maxEvents) fail('Event limit exceeded');
-      const event = { ...shaderTypeFields(canonicalShaderName(shader)), line: lines.indexOf(target), start: time(first), end: time(last), global, order, vars };
+      const event = { ...(builtin?shaderTypeFields(builtin):{shader}), line: lines.indexOf(target), start: time(first), end: time(last), global, order, vars };
       if (working.effects !== undefined && !Array.isArray(working.effects)) fail('Existing chart effects are not an array');
       working.effects ??= []; working.effects.push(event); eventCount++; summary.addedEvents++;
       return specialRef(target, 'paintEvents', { owner: working, key: 'effects', event });
+    },
+    setPaintUniform(ref,name,value){
+      check();if(!uniformName(name))fail('Invalid shader uniform name');const uniform=uniformValue(value);
+      return changeEvents([ref],(a,e)=>{if(a.ref.channel!=='Paint')fail('Expected paint reference');e.vars={...e.vars,[name]:uniform};return e;})[0];
+    },
+    setPaintUniformTrack(ref,name,segments){
+      check();if(!uniformName(name)||!Array.isArray(segments)||!segments.length||segments.length>256)fail('Invalid shader uniform track');
+      return changeEvents([ref],(a,e)=>{
+        if(a.ref.channel!=='Paint')fail('Expected paint reference');
+        let previous=a.ref.startTime,dimension;
+        const track=segments.map(segment=>{
+          checkRuntime();if(!Array.isArray(segment)||segment.length<4||segment.length>7)fail('Invalid shader uniform segment');
+          const [first,last,from,to,curve=1,left=0,right=1]=segment,start=beat(first),end=beat(last),v0=uniformValue(from),v1=uniformValue(to);
+          if(compare(start,previous)<0||compare(start,end)>=0||compare(end,a.ref.endTime)>0)fail('Shader segment outside paint interval or overlaps another segment');
+          if(!Number.isInteger(curve)||curve<1||curve>29||!Number.isFinite(left)||!Number.isFinite(right)||left<0||right>1||left>=right)fail('Invalid shader segment easing');
+          const size=Array.isArray(v0)?v0.length:0;
+          if(size!==(Array.isArray(v1)?v1.length:0)||(dimension!==undefined&&dimension!==size))fail('Inconsistent shader uniform dimensions');
+          dimension=size;previous=end;
+          return {startTime:time(start),endTime:time(end),start:v0,end:v1,easingType:curve,easingLeft:left,easingRight:right};
+        });
+        e.vars={...e.vars,[name]:track};return e;
+      })[0];
     },
     removeSpecialEvent(ref) {
       check(); const { owner, key, event } = resolve(ref, 'specialEvent'), events = owner[key], index = events?.indexOf(event) ?? -1;
@@ -619,7 +783,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
         checkRuntime(); const ref = readEventRef(entry); liveEvent(ref); return ref;
       });
     },
-    event(line, channel, start, duration, from, to, curve = 1, layer = currentLayer) { check(); replaceRange(resolve(line, 'line').line, channelType(channel), start, duration, from, to, curve, layer); },
+    event(line, channel, start, duration, from, to, curve = 1, layer = currentLayer) { check(); return replaceRange(resolve(line, 'line').line, channelType(channel), start, duration, from, to, curve, layer); },
     y(line, start, duration, from, to, curve = 1, layer = currentLayer) { return chartAPI.event(line, 'Y', start, duration, from, to, curve, layer); },
     rotate(line, start, duration, from, to, curve = 1, layer = currentLayer) { return chartAPI.event(line, 'Rotation', start, duration, from, to, curve, layer); },
     split(refs, interval) {
@@ -735,12 +899,14 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
       warnings.add('Visual copies preserve the source parent and bpmfactor and use local pose; world-space snapshots of animated parents are not supported.');
       return addLine(result);
     },
-    parent(child, parent) {
-      check(); const childLine = resolve(child, 'line').line, parentLine = resolve(parent, 'line').line;
+    parent(child, parent, rotateWithFather) {
+      check(); const childLine = resolve(child, 'line').line, parentLine = parent===null?null:resolve(parent, 'line').line;
+      if(rotateWithFather!==undefined&&typeof rotateWithFather!=='boolean')fail('Expected Bool rotateWithFather');
       const childIndex = lines.indexOf(childLine), parentIndex = lines.indexOf(parentLine), visited = new Set([childIndex]);
       let index = parentIndex;
       while (index >= 0) { if (visited.has(index)) fail('Parent cycle rejected'); visited.add(index); const ancestor = lineAt(index); index = ancestor.father ?? -1; }
       childLine.father = parentIndex;
+      if(rotateWithFather!==undefined)childLine.rotateWithFather=rotateWithFather;
     },
     alpha(line, start, duration, from, to, curve = 1, layer = currentLayer) { return chartAPI.event(line, 'Alpha', start, duration, from, to, curve, layer); },
     x(line, start, duration, from, to, curve = 1, layer = currentLayer) { return chartAPI.event(line, 'X', start, duration, from, to, curve, layer); },
@@ -970,7 +1136,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     noiseContextFields.noiseSelected = context.noiseSelected;
   }
   if (context.noiseLayerId !== undefined) noiseContextFields.noiseLayerId = noiseLayer(context.noiseLayerId);
-  const api = Object.freeze({ chart: Object.freeze(chartAPI), context: Object.freeze({ beat: beat(context.beat ?? [0, 0, 1]), lineIndex: currentIndex, layer: currentLayer, specialLayer: !noiseContext && context.specialLayer === true, ...noiseContextFields, ...(contextRange ? { range: contextRange } : {}) }) });
+  const api = Object.freeze({ chart: Object.freeze(chartAPI), context: Object.freeze({ beat: beat(context.beat ?? [0, 0, 1]), lineIndex: currentIndex, layer: currentLayer, specialLayer: !noiseContext && context.specialLayer === true, hasSelection: [selection.lines, selection.notes, selection.events, selection.noiseAreas, selection.noiseEvents].some(items => Boolean(items?.length)), ...noiseContextFields, ...(contextRange ? { range: contextRange } : {}) }) });
   return Object.freeze({
     api,
     finish() {

@@ -1,4 +1,4 @@
-import { beat, compileScript } from './language.mjs';
+import { beat, compileScript, SCRIPT_API_SIGNATURES } from './language.mjs';
 import { renderScratch } from './scratch-ui.mjs';
 
 // A deliberately one-way graphical subset. Switching tabs never changes source.
@@ -54,35 +54,71 @@ export function generateBlocks(blocks, offset=0) {
     return text;
   }).join('\n');
 }
-export const STATEMENTS = Object.freeze({ repeat:'重复', branch:'如果／否则', define:'声明变量', assign:'设置变量', event:'写入判定线事件' });
+export const STATEMENTS = Object.freeze({ repeat:'重复', branch:'如果／否则', define:'声明变量', assign:'设置变量', event:'写入判定线事件', api:'调用谱面接口' });
 export const EVENT_SLOTS=Object.freeze([['start','开始拍'],['duration','持续拍'],['from','起值'],['to','终值'],['easing','缓动编号'],['layer','普通层号']]);
-export const VALUES = Object.freeze({ number:'数字', beat:'拍数', currentBeat:'运行起点', bool:'布尔值', text:'文字', variable:'变量', math:'四则运算', compare:'比较', logic:'逻辑运算' });
+export const VALUES = Object.freeze({ number:'数字', beat:'拍数', currentBeat:'运行起点', bool:'布尔值', text:'文字', variable:'变量', nil:'空值', list:'列表', item:'取列表项', call:'谱面接口结果', math:'四则运算', compare:'比较', logic:'逻辑运算' });
 export const OPERATORS = Object.freeze({ math:['+','-','*','/','%'],compare:['==','!=','<','<=','>','>='],logic:['&&','||'] });
 export function newValue(type='number') {
+  if(type==='list')return {type,items:[]};
+  if(type==='item')return {type,list:newValue('list'),index:newValue('number')};
+  if(type==='call')return newApiCall('call','lineCount');
   if(OPERATORS[type])return {type,op:OPERATORS[type][0],left:newValue(type==='logic'?'bool':'number'),right:newValue(type==='logic'?'bool':'number')};
   return {type,value:({number:'0',beat:'1',bool:'true',text:'',variable:'value'})[type]??''};
 }
+export const API_BLOCKS=Object.freeze(Object.fromEntries(Object.entries(SCRIPT_API_SIGNATURES).filter(([name])=>name!=='edit')));
+const API_GROUPS=[['噪域',/noise/i],['画笔',/paint/i],['节奏',/bpm|seconds|offset/i],['事件与控制',/event|control|split|stick|distribute|freeze|motion/i],['判定线与音符',/.*/]];
+const API_LABELS={lines:'全部判定线',selectedLines:'所选判定线',createLine:'新建判定线',event:'写入普通事件',specialEvent:'写入特殊事件',events:'读取普通事件',eventsIn:'按时间筛选事件',removeEvents:'删除事件',paint:'新建画笔',setPaintUniformTrack:'设置动态画笔参数',setPaintUniform:'设置静态画笔参数',createNoiseArea:'新建噪域',createNoiseLayer:'新建噪域层',setNoiseLayerSkin:'设置噪域皮肤',setControl:'设置距离控制曲线',bpmAt:'读取节拍速度'};
+export const API_CATALOG=Object.freeze(Object.keys(API_BLOCKS).map(id=>Object.freeze({id,group:API_GROUPS.find(([,pattern])=>pattern.test(id))[0],label:API_LABELS[id]??id})));
+export function apiSlot(method,raw){
+  const key=raw.replace(/\?$/,''),optional=raw.endsWith('?');
+  if(['from','to'].includes(key)&&/specialEvent|setEventValues/.test(method))return {label:key,hint:'按轨道使用数字、RGB 列表或文字',value:newValue()};
+  if(['start','end','duration','beat'].includes(key))return {label:({start:'开始拍',end:'结束拍',duration:'持续拍',beat:'拍点'})[key],hint:'拍数，例如 3/2',value:newValue('beat')};
+  if(['refs','points','segments','parameters','uniforms'].includes(key))return {label:key,hint:'用列表积木组织项目',value:newValue('list')};
+  if(['name','shader','skin','mode','channel','layerId','id','replacement'].includes(key)){
+    const defaults={shader:'chromatic',mode:'Overlap',channel:method==='setNoiseLayerSkin'?'normal':method==='specialEvent'?'ScaleX':'X',layerId:'default',id:'default',replacement:'default'};
+    return {label:key,hint:'文字',value:{type:'text',value:defaults[key]??''}};
+  }
+  if(['global','instant','invert','rotateWithFather'].includes(key))return {label:key,hint:'布尔值',value:{type:'bool',value:'false'}};
+  if(['line','child','parent','note','area','ref','source','target','motion','fragment'].includes(key))return {label:key,hint:'使用谱面接口结果或变量引用',value:newValue('variable')};
+  return {label:key,hint:optional?'可选数字':'数字',value:{type:'number',value:['curve','easing','right'].includes(key)?'1':'0'}};
+}
+export function newApiCall(type,method){
+  if(!Object.hasOwn(API_BLOCKS,method))throw Error('未知谱面接口');
+  return {type,method,args:API_BLOCKS[method].parameters.slice(0,API_BLOCKS[method].minArgs).map(name=>apiSlot(method,name).value)};
+}
 export function newStatement(type) {
+  if(type==='api')return newApiCall(type,'createLine');
   if(type==='event')return {type,channel:'X',slots:{start:newValue('currentBeat'),duration:newValue('beat'),from:newValue(),to:{type:'number',value:'100'},easing:{type:'number',value:'1'},layer:newValue()}};
   if(type==='repeat')return {type,value:{type:'number',value:'3'},body:[]};
   if(type==='branch')return {type,value:newValue('bool'),body:[],otherwise:[]};
   if(type==='define'||type==='assign')return {type,name:'value',value:newValue()};
   return {type,values:{}};
 }
+export const TRIGGERS=Object.freeze({run:'当点击执行',selection:'当有选区',condition:'当条件成立'});
+export function newStack(trigger='run',x=20,y=20){return {trigger,x,y,blocks:[],...(trigger==='condition'?{condition:newValue('bool')}:{})};}
 export function normalizeProject(project) {
-  if(!project||project.schema!==1||!Array.isArray(project.blocks))throw Error('积木工程格式无效');
+  if(!project||![1,2].includes(project.schema))throw Error('积木工程格式无效');
   let count=0;
   const check=depth=>{if(depth>12||++count>160)throw Error('积木工程最多160个积木，嵌套最多12层');};
   const text=(v,max=256)=>{if(typeof v!=='string'||v.length>max)throw Error('积木字段过长或无效');return v;};
   function value(v,depth){
     check(depth);if(!v||!Object.hasOwn(VALUES,v.type))throw Error('未知值积木');const {type}=v;
+    if(type==='call')return call(v,depth);
+    if(type==='list'){if(!Array.isArray(v.items)||v.items.length>32)throw Error('列表积木最多32项');return {type,items:v.items.map(item=>value(item,depth+1))};}
+    if(type==='item')return {type,list:value(v.list,depth+1),index:value(v.index,depth+1)};
     if(OPERATORS[type]){if(!OPERATORS[type].includes(v.op))throw Error('无效的运算符');return {type,op:v.op,left:value(v.left,depth+1),right:value(v.right,depth+1)};}
     return {type,value:text(v.value)};
+  }
+  function call(v,depth){
+    if(!Object.hasOwn(API_BLOCKS,v.method))throw Error('未知谱面接口');const s=API_BLOCKS[v.method];
+    if(!Array.isArray(v.args)||v.args.length<s.minArgs||v.args.length>s.maxArgs)throw Error('谱面接口参数数量不正确');
+    return {type:v.type,method:v.method,args:v.args.map(arg=>value(arg,depth+1))};
   }
   function list(items,depth){
     if(!Array.isArray(items)||items.length>160)throw Error('无效的积木栈');
     return items.map(b=>{
       check(depth);if(!b||typeof b.type!=='string')throw Error('无效的积木');const {type}=b;
+      if(type==='api')return call(b,depth);
       const spec=BLOCK_TYPES.find(s=>s.id===type);
       if(spec)return {type,values:Object.fromEntries(spec.fields.flatMap(([key])=>b.values?.[key]===undefined?[]:[[key,text(b.values[key])]]))};
       if(type==='event'){
@@ -94,12 +130,28 @@ export function normalizeProject(project) {
       throw Error('未知语句积木');
     });
   }
-  return {schema:1,blocks:list(project.blocks,0)};
+  if(project.schema===1)return {schema:1,blocks:list(project.blocks,0)};
+  if(!Array.isArray(project.stacks)||project.stacks.length>24)throw Error('积木工程最多24个脚本栈');
+  return {schema:2,stacks:project.stacks.map(s=>{
+    if(!s||!Object.hasOwn(TRIGGERS,s.trigger)||![s.x,s.y].every(n=>Number.isSafeInteger(n)&&n>=0&&n<=6000))throw Error('无效的脚本栈位置或触发条件');
+    return {...newStack(s.trigger,s.x,s.y),blocks:list(s.blocks,0),...(s.trigger==='condition'?{condition:value(s.condition,1)}:{})};
+  })};
+}
+export function asCanvas(project){
+  const p=project?normalizeProject(project):null;
+  return p?.schema===2?p:{schema:2,stacks:[{...newStack(),blocks:p?.blocks??[]}]};
 }
 export function generateProject(project){
-  const {blocks}=normalizeProject(project),parameters=[],requirements=new Set();let index=0;
+  const normalized=normalizeProject(project),parameters=[],requirements=new Set();let index=0;
+  const canvas=normalized.schema===2;
+  function located(path,fn){try{return fn();}catch(error){if(!error.blockPath)error.blockPath=path;throw error;}}
   const name=text=>{if(!/^[A-Za-z_][A-Za-z_0-9]*$/.test(text)||text.startsWith('__block'))throw Error('变量名称须为英文标识符，且不能以 __block 开头');return text;};
+  const call=v=>`chart.${v.method}(${v.args.map(value).join(', ')})`;
   function value(v){
+    if(v.type==='nil')return 'null';
+    if(v.type==='list')return `[${v.items.map(value).join(', ')}]`;
+    if(v.type==='item')return `(${value(v.list)})[${value(v.index)}]`;
+    if(v.type==='call')return call(v);
     if(OPERATORS[v.type])return `(${value(v.left)} ${v.op} ${value(v.right)})`;
     if(v.type==='variable')return name(v.value);
     if(v.type==='currentBeat')return 'context.beat';
@@ -108,28 +160,40 @@ export function generateProject(project){
     if(v.type==='bool'){if(!['true','false'].includes(v.value))throw Error('布尔值须为 true 或 false');return v.value;}
     const n=Number(v.value);if(!v.value.trim()||!Number.isFinite(n))throw Error('数字积木需要有限数字');return String(n);
   }
-  function statements(items,depth=0){
+  function statements(items,depth=0,path=[],trigger='run'){
     const pad='  '.repeat(depth);
-    return items.map(b=>{
+    return items.map((b,i)=>{const here=[...path,i];return located(here,()=>{
+      const marker=`${pad}// block ${JSON.stringify(here)}\n`;
+      if(b.type==='api')return marker+`${pad}${call(b)};\n`;
+      if(b.type==='motionTrail'&&trigger!=='run')throw Error('运动拖尾需要专用定位，只能放在「当点击执行」栈');
+      if(b.type==='noteEntrance'&&canvas){
+        const [, , ...lines]=generateBlocks([b],index++).split('\n');
+        return marker+lines.filter(line=>{if(line.startsWith('param ')){parameters.push({line,path:here});return false;}return Boolean(line);}).map(line=>pad+line+'\n').join('');
+      }
       if(b.type==='event'){
         requirements.add('event');const n=++index,line=`__blockLine${n}`;
-        return `${pad}for (var ${line} in chart.selectedLines()) {\n${pad}  chart.event(${line}, Channel.${b.channel}, ${EVENT_SLOTS.map(([key])=>value(b.slots[key])).join(', ')});\n${pad}}\n`;
+        return marker+`${pad}for (var ${line} in chart.selectedLines()) {\n${pad}  chart.event(${line}, Channel.${b.channel}, ${EVENT_SLOTS.map(([key])=>value(b.slots[key])).join(', ')});\n${pad}}\n`;
       }
-      if(b.type==='repeat')return `${pad}for (var __block${++index} in range(${value(b.value)})) {\n${statements(b.body,depth+1)}${pad}}\n`;
-      if(b.type==='branch')return `${pad}if (${value(b.value)}) {\n${statements(b.body,depth+1)}${pad}} else {\n${statements(b.otherwise,depth+1)}${pad}}\n`;
-      if(b.type==='define'||b.type==='assign')return `${pad}${b.type==='define'?'var ':''}${name(b.name)} = ${value(b.value)};\n`;
+      if(b.type==='repeat')return marker+`${pad}for (var __block${++index} in range(${value(b.value)})) {\n${statements(b.body,depth+1,[...here,'body'],trigger)}${pad}}\n`;
+      if(b.type==='branch')return marker+`${pad}if (${value(b.value)}) {\n${statements(b.body,depth+1,[...here,'body'],trigger)}${pad}} else {\n${statements(b.otherwise,depth+1,[...here,'otherwise'],trigger)}${pad}}\n`;
+      if(b.type==='define'||b.type==='assign')return marker+`${pad}${b.type==='define'?'var ':''}${name(b.name)} = ${value(b.value)};\n`;
       const [, , ...lines]=generateBlocks([b],index++).split('\n');requirements.add(b.type);
-      return lines.filter(line=>{if(line.startsWith('param ')){parameters.push(line);return false;}return Boolean(line);}).map(line=>pad+line+'\n').join('');
-    }).join('');
+      return marker+lines.filter(line=>{if(line.startsWith('param ')){parameters.push({line,path:here});return false;}return Boolean(line);}).map(line=>pad+line+'\n').join('');
+    });}).join('');
   }
-  const body=statements(blocks);
+  const body=canvas?normalized.stacks.map((s,i)=>located([i],()=>{
+    const condition=s.trigger==='selection'?'context.hasSelection':s.trigger==='condition'?value(s.condition):'true';
+    return `// block ${JSON.stringify([i])}\nif (${condition}) {\n${statements(s.blocks,1,[i,'blocks'],s.trigger)}}\n`;
+  })).join(''):statements(normalized.blocks);
   if(requirements.has('motionTrail')&&requirements.has('noteEntrance'))throw Error('拖尾和音符入场需要不同的选区，请分别生成脚本');
   const directive=requirements.has('motionTrail')?'// @script target=motion anchor=selection-or-range layer=all-local\n':requirements.has('noteEntrance')?'// @script target=notes anchor=selection\n':requirements.size?'// @script target=lines anchor=cursor\n':'';
-  const source=directive+'// 由积木工作区生成\n'+(parameters.length?parameters.join('\n')+'\n':'')+body;
-  compileScript(source);return source;
+  if(canvas&&requirements.has('motionTrail')&&normalized.stacks.length>1)throw Error('运动拖尾使用独立定位，请放在单栈工程中');
+  const source=directive+'// 由积木工作区生成\n'+parameters.map(p=>`// block ${JSON.stringify(p.path)}\n${p.line}\n`).join('')+body;
+  try{compileScript(source);}catch(error){const marker=source.split('\n').slice(0,error.line??1).findLast(line=>line.trimStart().startsWith('// block '));if(marker)error.blockPath=JSON.parse(marker.trimStart().slice(9));throw error;}
+  return source;
 }
 export function renderBlocks(doc,onSource,project){
-  if(project)return renderScratch(doc,onSource,project,{BLOCK_TYPES,OPTIONS,STATEMENTS,VALUES,OPERATORS,EVENT_SLOTS,newStatement,newValue,normalizeProject,generateProject});
+  if(project)return renderScratch(doc,onSource,project,{BLOCK_TYPES,OPTIONS,STATEMENTS,VALUES,OPERATORS,EVENT_SLOTS,TRIGGERS,API_BLOCKS,API_CATALOG,apiSlot,newApiCall,newStack,asCanvas,newStatement,newValue,normalizeProject,generateProject});
   const root=doc.createElement('div');root.className='rpen-script-blocks';let blocks=[];
   const el=(tag,text)=>{const n=doc.createElement(tag);if(text)n.textContent=text;return n;};
   const notice=el('p','简单积木仅支持下列模板，可排序和修改参数。代码不会反向转换成积木；切换标签保留代码。生成时会明确确认覆盖。');notice.className='rpen-script-note';root.append(notice);

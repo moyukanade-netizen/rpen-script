@@ -1,4 +1,6 @@
-# 谱面脚本 1.3.0：语言与 API 手册
+# 谱面脚本 1.4.0：语言与 API 手册
+
+第一次接触编程，可先读[零基础教程](<TUTORIAL.md>)，再回本手册查签名、取点和执行规则。
 
 ChartScript 是用于受控谱面操作的脚本语言。执行时先计算工作副本并校验，成功后一次提交到宿主，可一次原生撤销；失败或取消不提交，不自动保存。源码、参数、选区、起点或目标谱面会话改变后，旧计划失效。
 
@@ -6,7 +8,7 @@ ChartScript 是用于受控谱面操作的脚本语言。执行时先计算工�
 
 工作台顶部点「文件」会在标签上方展开横排命令。删除个人脚本需确认；成功后关闭当前标签，回到最近的左侧标签，没有左侧标签就显示无脚本状态，右侧标签保留。
 
-「积木工作区」左侧按类别提供积木，右侧可拖放、重排、嵌套重复和条件分支。变量与运算可插入数值槽，包括判定线事件的拍点、值和层号。也可以先点击语句积木再点插入位，用下拉框选择值类型。保存／导出同时保存积木工程和当前代码；只有点「从积木生成代码」才会修改代码，已有代码需确认覆盖。
+「积木工作区」左侧按类别提供积木，右侧画布可拖放多组脚本栈，并支持复制、撤销、重做及错误定位。用「当点击执行」「当有选区」「当条件成立」帽子起头；各栈按创建顺序、在主动执行或试运行中才检查触发条件，不监听宿主事件。`context.hasSelection` 表示真实选区，当前判定线的默认回退不算选中。语句可重排、嵌套重复和条件分支。变量与运算可插入数值槽，包括判定线事件的拍点、值和层号。也可以先点击语句积木再点插入位，用下拉框选择值类型。保存／导出同时保存积木工程和当前代码；只有点「从积木生成代码」才会修改代码，已有代码需确认覆盖。
 
 ```java
 param Int count = 8;
@@ -180,7 +182,7 @@ param Beat interval = beat("1/8");
 | `createEventLayer(line)` | 追加空普通层并返回层号。脚本普通层号范围 `0..31`，宿主界面可能只展示前几层。 |
 | `specialEvents(line, channel)`、`selectedSpecialEvents(channel?)` | 返回只读特殊事件引用；可读取 `channel`、`line`、`startTime/endTime`（Beat）、`layer`（`"Special"`）。普通 `selectedEvents` 仍用于普通层。 |
 | `specialEvent(line, channel, start, duration, from, to, curve?)` | 创建或覆盖完全同区间的特殊事件，返回新引用。部分重叠会报错，不自动裁切。 |
-| `paint(line, start, duration, shader, global?, order?, uniforms?)` | 追加内置 Shader（画笔）事件，允许叠加；`global=false`、`order=0`，uniforms 为 `[[name, value], ...]`，支持有限数、Bool 或 2–4 分量向量。 |
+| `paint(line, start, duration, shader, global?, order?, uniforms?)` | 追加内置 Shader 或谱面素材相对路径（`.glsl` / `.frag`）的画笔事件，允许叠加；`global=false`、`order=0`，uniforms 为 `[[name, value], ...]`，支持有限数、Bool 或 2–4 分量向量。 |
 | `removeSpecialEvent(ref)` | 按引用删除特殊事件；已删除、已替换或跨运行的引用不能使用。 |
 | `control(line, channel)` | 读取距离曲线，返回 `{distance, value, easing}` 的只读记录数组。 |
 | `setControl(line, channel, points)` | 替换距离曲线；`[]` 清除，否则传至少两个 `[distance, value, easing?]` 点，距离需严格递增。 |
@@ -198,6 +200,22 @@ chart.x(line, beat(0), beat(2), 0, 100, 1, layer);
 chart.specialEvent(line, SpecialChannel.Color, beat(0), beat(2), [255, 0, 0], [0, 0, 255]);
 chart.setControl(line, ControlChannel.Alpha, [[0, 1], [600, 0, 1]]);
 ```
+
+### 事件查找、修改与清理
+
+| 签名 | 行为 |
+| --- | --- |
+| `eventsIn(refs, start, end, mode?)` | 在已有引用数组中按闭区间查询；模式 `Overlap`（默认）、`Inside`、`Start`、`End`。 |
+| `setEventTime(refs, start, end)`、`setEventStartTime(refs, start)`、`setEventEndTime(refs, end)` | 批量修改起止 Beat；返回新引用，旧引用失效。画笔参数轨随开始拍平移，越出新范围时报错。 |
+| `setEventValues(refs, from, to)`、`setEventEasing(refs, curve, left?, right?)` | 批量更改起止值或标准缓动；不适用于画笔、噪域激活区间。 |
+| `setEventFlags(refs, linkGroup, instant)` | 设置普通／特殊事件的非负整数链接组与瞬时标记；瞬时事件的终值等于起值。 |
+| `removeEvents(refs)` | 删除显式传入的普通、特殊、噪域或激活区间引用。 |
+| `clearLineEvents(line, layer, channel)`、`clearNoiseTrack(area, channel)` | 清空指定轨并返回删除数量；普通层可用 `-1` 表示所有普通层，`"Special"` 用于特殊层；`"Activation"` 用于噪域激活轨。 |
+| `setPaintUniform(ref, name, value)` | 设置静态参数，返回更新后的画笔引用。 |
+| `setPaintUniformTrack(ref, name, segments)` | 替换动态参数轨，返回新引用。每段为 `[startBeat,endBeat,from,to,easing?,left?,right?]`；同轨各段顺序排列、不重叠且在画笔区间内，端点维度一致。 |
+| `beatToSeconds(beat)`、`secondsToBeat(seconds)`、`bpmAt(beat)`、`chartOffset()` | 用全局节奏表转换、查询 BPM；偏移以秒返回，不自动加到节奏转换。秒转拍采用宿主拍点量化。 |
+
+以上接口使用显式目标而不是可变的全局目标栈。使用 `chart.lines()[index]`、`chart.noiseAreas()[index]` 选择目标，数组 `.length` 查询数量；`for` 可清理多条线或多个区域。`parent(child, parent, rotateWithFather?)` 可指定旋转继承，`null` 解除父线。普通事件创建与 `noiseActivate` 返回新事件引用。
 
 ### 运动与批量处理
 
@@ -231,6 +249,11 @@ chart.setControl(line, ControlChannel.Alpha, [[0, 1], [600, 0, 1]]);
 | `noiseLayers()` | 当前渲染层的 id/name 只读快照数组，包含本次脚本已创建的层。 |
 | `createNoiseLayer(name)` | 使用宿主默认皮肤创建渲染层，返回可立即用于分配噪域的字符串 ID。 |
 | `setNoiseLayer(ref, layerId)` | 分配到已有渲染层。 |
+| `noiseLayerInfo(id)`、`renameNoiseLayer(id, name)` | 读取皮肤等设置快照或重命名渲染层。 |
+| `setNoiseLayerSkin(id, skin, parameters?, channel?)` | 选择谱面自带的 `shader/名称`（空串恢复默认），参数为键值对列表，渲染通道 `normal` 或 `low`。 |
+| `removeNoiseLayer(id, replacement?)` | 默认层不能删除；非空层必须明确指定替代层，噪域本身不会被删除。 |
+| `noiseIntervals(area)`、`selectedNoiseIntervals()` | 读取激活区间引用，支持时间查询、改拍、删除。 |
+| `setNoiseReadyFlash(refs, seconds)` | 修改激活区间的预备闪烁，返回新引用。 |
 | `noiseActivate(ref, start, duration, readyFlash?)` | 追加激活区间；readyFlash 默认 0，单位秒。 |
 | `noiseEvent(ref, channel, start, duration, from, to, easing?, anchorX?, anchorY?)` | 创建噪域数值事件，返回事件引用。 |
 | `noiseEvents(ref, channel)` | 查询指定 NoiseChannel 的数值事件。 |
@@ -333,4 +356,4 @@ chart.noiseEvent(area, NoiseChannel.Rotation, context.beat, beat(2), 0, 90, 1, 0
 
 默认运行预算包括操作 100000、循环 10000、函数调用深度 16、AST 深度 128/节点 20000、单字符串 65536 字符、累计字符串工作 1048576。引擎限制新增线 256、总事件 20000、音符 100000，另有运行时间预算；解释器分段让出以支持取消。噪域最多现存 512 个、每次累计新建 128 个，渲染层每次累计最多新建 32 层；激活与数值事件共同计入事件预算，删除不退还累计生成预算。这些限制不等同完整操作系统沙箱。
 
-不支持磁盘大谱与协作谱面执行，无目标文档不能应用。脚本只改工作副本，验证成功才一次提交；标准谱面对象脱离模组仍可重新打开。生成或移动内容后，应确认视觉、流速及音符表现再保存。
+不支持磁盘大谱，无目标文档不能应用。协作执行须在已同步且提交队列为空的宿主会话内运行；本地预览不是提交成功，服务器确认后才计入可撤销历史。连接中断或超时请先核对同步状态。脚本只改工作副本，验证成功才一次提交；标准谱面对象脱离模组仍可重新打开。生成或移动内容后，应确认视觉、流速及音符表现再保存。
