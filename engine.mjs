@@ -112,8 +112,18 @@ function heldAt(events, position, fallback = 0, clock = value => value) {
   return result;
 }
 
+function countChartEvents(chart) {
+  const size=list=>Array.isArray(list)?list.length:0;
+  let count=[chart?.effects,chart?.shaderEvents,chart?.META?.effects].reduce((n,list)=>n+size(list),0);
+  for(const area of Array.isArray(chart?.blockAreaList)?chart.blockAreaList:[])for(const [type] of NOISE_TRACKS)count+=size(area?.[type]);
+  for(const line of Array.isArray(chart?.judgeLineList)?chart.judgeLineList:[])for(const layer of [...(Array.isArray(line?.eventLayers)?line.eventLayers:[]),line?.extended])for(const list of Object.values(layer??{}))count+=size(list);
+  return count;
+}
 /** Transactional local-pose chart adapter. No session, DOM, filesystem or host object is exposed. */
 export function createScriptEngine(input, selection = {}, context = {}, options = {}) {
+  const started=Date.now();
+  const originalEventCount=countChartEvents(input);
+  if(originalEventCount>500000)fail('Script chart size limit exceeded: more than 500000 existing events');
   const working = clone(input);
   assertChart(working);
   const lines = working.judgeLineList ?? (working.judgeLineList = []);
@@ -127,12 +137,12 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
   limits.maxNewLines = Math.min(256, limits.maxNewLines); limits.maxEvents = Math.min(20000, limits.maxEvents); limits.maxNotes = Math.min(100000, limits.maxNotes);
   limits.maxNoiseAreas = Math.min(512, limits.maxNoiseAreas); limits.maxNewNoiseAreas = Math.min(128, limits.maxNewNoiseAreas);
   limits.maxNewNoiseLayers = Math.min(MAX_NEW_NOISE_LAYERS, limits.maxNewNoiseLayers);
-  const started = Date.now(), areaRefs = new Map(), records = new Map(), lineRefs = new Map(), warnings = new Set();
+  const eventCeiling=options.limits?.maxEvents!==undefined?limits.maxEvents:Math.min(500000,Math.max(20000,originalEventCount+limits.maxEvents));
+  const areaRefs = new Map(), records = new Map(), lineRefs = new Map(), warnings = new Set();
   let nextNoiseLayerNumber = 1, writtenControlPoints = 0;
-  let nextId = 1, finished = false, generatedEvents = 0, eventCount = countEvents();
+  let nextId = 1, finished = false, generatedEvents = 0, eventCount = originalEventCount;
   const noteCount = lines.reduce((n, line) => n + (line.notes?.length ?? 0), 0);
   const summary = { addedLines: 0, addedNoiseLayers: 0, addedNoiseAreas: 0, removedNoiseAreas: 0, addedEvents: 0, removedEvents: 0, movedNotes: 0, editedEvents: 0, originalLines: lines.length, originalNotes: noteCount, originalEvents: eventCount, preservedOriginalNotes: 0 };
-  function countEvents() { return [working.effects, working.shaderEvents, working.META?.effects].reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0) + areas.reduce((n, area) => n + NOISE_TRACKS.reduce((sum, [type]) => sum + (area[type]?.length ?? 0), 0), 0) + lines.reduce((n, line) => n + [...(line.eventLayers ?? []), line.extended ?? {}].reduce((m, layer) => m + Object.values(layer ?? {}).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0), 0), 0); }
   function checkRuntime() {
     if (finished) fail('Engine is already finished');
     if (options.signal?.aborted) fail('Script cancelled');
@@ -144,7 +154,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
   }
   function check() {
     checkRuntime();
-    if (areas.length > limits.maxNoiseAreas || lines.length - initialLines > limits.maxNewLines || eventCount > limits.maxEvents || generatedEvents > limits.maxEvents || noteCount > limits.maxNotes) fail('Script chart size limit exceeded');
+    if (areas.length > limits.maxNoiseAreas || lines.length - initialLines > limits.maxNewLines || eventCount > eventCeiling || generatedEvents > limits.maxEvents || noteCount > limits.maxNotes) fail('Script chart size limit exceeded');
   }
   check();
   function handle(kind, record, properties = {}) {
@@ -209,7 +219,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     const count = eventCount - old.length + plan.length;
     const oldSet = new Set(old), planSet = new Set(plan);
     const removed = old.filter(event => !planSet.has(event)).length, inserted = plan.filter(event => !oldSet.has(event)).length;
-    if (count > limits.maxEvents || generatedEvents + inserted > limits.maxEvents) fail('Noise event budget exceeded');
+    if (count > eventCeiling || generatedEvents + inserted > limits.maxEvents) fail('Noise event budget exceeded');
     check(); area[type] = plan; eventCount = count; generatedEvents += inserted;
     summary.editedEvents += Math.min(removed, inserted);
     summary.addedEvents += Math.max(0, inserted - removed); summary.removedEvents += Math.max(0, removed - inserted);
@@ -314,8 +324,8 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
   function addLine(line) {
     check(); if (lines.length - initialLines >= limits.maxNewLines) fail('New line limit exceeded');
     const addedCount = [...(line.eventLayers ?? []), line.extended ?? {}].reduce((n, layer) => n + Object.values(layer ?? {}).reduce((m, events) => m + (Array.isArray(events) ? events.length : 0), 0), 0);
-    if (eventCount + addedCount > limits.maxEvents) fail('Event limit exceeded');
-    lines.push(line); eventCount += addedCount; summary.addedLines++; summary.addedEvents += addedCount; check(); return lineRef(line);
+    if (eventCount + addedCount > eventCeiling || generatedEvents + addedCount > limits.maxEvents) fail('Event limit exceeded');
+    lines.push(line); eventCount += addedCount; generatedEvents += addedCount; summary.addedLines++; summary.addedEvents += addedCount; check(); return lineRef(line);
   }
   function layerIndex(value = currentLayer, all = false) {
     if (!Number.isInteger(value) || value < (all ? -1 : 0) || value > 31) fail('事件层必须为 0..31（查询可用 -1 表示全部层）');
@@ -355,9 +365,10 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
     if (type === 'alphaEvents' && !old.length && valueOf(a) > 0) plan.push(createEvent(0, 0, 0, valueOf(a)));
     const event = createEvent(from, to, 0, 1); event.startTime = time(a); event.endTime = time(b); event.easingType = curve;
     plan.push(event); plan.sort((x, y) => compare(beat(x.startTime), beat(y.startTime)));
-    if (eventCount - old.length + plan.length > limits.maxEvents) fail('Event limit exceeded');
+    const previousEvents=new Set(old),newEvents=plan.filter(item=>!previousEvents.has(item)).length;
+    if (eventCount - old.length + plan.length > eventCeiling || generatedEvents + newEvents > limits.maxEvents) fail('Event limit exceeded');
     ensureLayer(line, layerNumber);
-    eventCount += plan.length - old.length;
+    eventCount += plan.length - old.length; generatedEvents += newEvents;
     line.eventLayers[layerNumber][type] = plan;
     const oldSet = new Set(old), planSet = new Set(plan);
     const removed = old.filter(event => !planSet.has(event));
@@ -711,9 +722,9 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
         else if (compare(a, last) < 0 && compare(b, first) > 0) fail('Special event overlaps an existing interval; remove it explicitly before replacing');
         else next.push(old);
       }
-      if (eventCount + 1 - replaced > limits.maxEvents) fail('Event limit exceeded');
+      if (eventCount + 1 - replaced > eventCeiling || generatedEvents >= limits.maxEvents) fail('Event limit exceeded');
       next.push(event); next.sort((a, b) => compare(beat(a.startTime), beat(b.startTime)));
-      target.extended ??= {}; target.extended[type] = next; eventCount += 1 - replaced;
+      target.extended ??= {}; target.extended[type] = next; eventCount += 1 - replaced; generatedEvents++;
       if (replaced) { summary.editedEvents++; summary.removedEvents += replaced - 1; } else summary.addedEvents++;
       return specialRef(target, type, { owner: target.extended, key: type, event });
     },
@@ -733,10 +744,10 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
           vars[pair[0]] = [...value];
         } else vars[pair[0]] = typeof value === 'boolean' ? Number(value) : numeric(value);
       }
-      if (eventCount + 1 > limits.maxEvents) fail('Event limit exceeded');
+      if (eventCount + 1 > eventCeiling || generatedEvents >= limits.maxEvents) fail('Event limit exceeded');
       const event = { ...(builtin?shaderTypeFields(builtin):{shader}), line: lines.indexOf(target), start: time(first), end: time(last), global, order, vars };
       if (working.effects !== undefined && !Array.isArray(working.effects)) fail('Existing chart effects are not an array');
-      working.effects ??= []; working.effects.push(event); eventCount++; summary.addedEvents++;
+      working.effects ??= []; working.effects.push(event); eventCount++; generatedEvents++; summary.addedEvents++;
       return specialRef(target, 'paintEvents', { owner: working, key: 'effects', event });
     },
     setPaintUniform(ref,name,value){
@@ -803,7 +814,7 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
         const count = Number((numerator + denominator - 1n) / denominator);
         if (!Number.isSafeInteger(count) || count < 1) fail('切割数量超出安全范围');
         total += count; counts.set(entry.event, count);
-        if (total + generatedEvents > limits.maxEvents || eventCount - entries.length + total > limits.maxEvents) fail('切割超过事件预算 (budget)');
+        if (total + generatedEvents > limits.maxEvents || eventCount - entries.length + total > eventCeiling) fail('切割超过事件预算 (budget)');
       }
       const groups = eventGroups(entries), replacements = new Map(), result = [];
       for (const group of groups) for (const entry of group) {
@@ -1113,8 +1124,9 @@ export function createScriptEngine(input, selection = {}, context = {}, options 
         next[type] = selected.length ? selected.map(entry => clone(entry.event)) : [createEvent(heldAt(plan.line.eventLayers[0][type] ?? [], position, 0, clock), undefined, position, valueOf(plan.end))];
       }
       const delta = MOTION.reduce((n, type) => n + next[type].length - (layer[type]?.length ?? 0), 0);
-      if (eventCount + delta > limits.maxEvents) fail('Event limit exceeded');
-      eventCount += delta;
+      const copied=MOTION.reduce((n,type)=>n+next[type].length,0);
+      if (eventCount + delta > eventCeiling || generatedEvents + copied > limits.maxEvents) fail('Event limit exceeded');
+      eventCount += delta; generatedEvents += copied;
       target.eventLayers ??= []; target.eventLayers[0] = next;
       const replaced = MOTION.reduce((n, type) => n + Math.min(next[type].length, layer[type]?.length ?? 0), 0);
       summary.editedEvents += replaced; summary.addedEvents += Math.max(0, delta); summary.removedEvents += Math.max(0, -delta); check();

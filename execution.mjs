@@ -1,6 +1,6 @@
 import { captureSelection } from '@rpen/application/batch-edit.mjs';
 import { assertChart } from '@rpen/core/chart.mjs';
-import { beatValue } from '@rpen/core/beat.mjs';
+import { beatValue, fromNumber } from '@rpen/core/beat.mjs';
 import { compileScript, runScript, beat, beatNumber } from './language.mjs';
 import { createScriptEngine } from './engine.mjs';
 
@@ -59,8 +59,19 @@ export function captureExecution(editor,compiled,{anchorBeat,range,explicitRange
  let selectedRange=range&&{start:beat(range.start),end:beat(range.end)};
  if(target==='motion'&&chosen.length&&!selectedRange){const events=chosen.map(v=>original.judgeLineList[v.lineIndex]?.eventLayers?.[v.layer]?.[v.type]?.[v.index]);if(events.some(v=>!v))throw Error('所选事件已变化');selectedRange={start:beat(events.reduce((a,v)=>beatValue(v.startTime)<beatValue(a)?v.startTime:a,events[0].startTime)),end:beat(events.reduce((a,v)=>beatValue(v.endTime)>beatValue(a)?v.endTime:a,events[0].endTime))};}
  if(selectedRange&&compareExecutionBeats(selectedRange.start,selectedRange.end)>=0)throw Error('区间终点必须晚于起点');
+ let noteAnchor;
+ for(const {lineIndex,index} of req.anchor==='selection'&&target==='notes'?selection.notes:[]){
+   const time=original.judgeLineList[lineIndex]?.notes?.[index]?.startTime;
+   if(!Array.isArray(time))throw Error('所选音符已变化或拍点无效，请重新选择');
+   let exact;try{exact=beat(time);}catch(error){throw Error(`所选音符拍点无法表示：判定线 ${lineIndex}，音符 ${index+1}（${error.message}）`);}
+   if(!noteAnchor||compareExecutionBeats(exact,noteAnchor)<0)noteAnchor=exact;
+ }
+ function playheadBeat(){
+   const value=editor.currentBeat();
+   try{return beat(value);}catch(error){if(error.code!=='BEAT_OVERFLOW'|| !Number.isFinite(value))throw error;return beat(fromNumber(value));}
+ }
  const noiseArea=original.blockAreaList?.[selection.noiseSelected];
- const context=freeze({specialLayer:selection.specialLayer,noiseActive:selection.noiseActive,noiseSelected:selection.noiseSelected,...(selection.noiseActive&&noiseArea?.layerId!==undefined?{noiseLayerId:noiseArea.layerId}:{}),...(pendingPosition?{}:{beat:beat(anchorBeat??(selectedRange?.start??editor.currentBeat()))}),lineIndex,layer:selection.eventLayer??session.eventLayer??0,...(selectedRange?{range:selectedRange,...(range&&explicitRange===true?{explicitRange:true}:{})}:{}),...(target==='motion'?{motionMode:'sample-all-local'}:{})});
+ const context=freeze({specialLayer:selection.specialLayer,noiseActive:selection.noiseActive,noiseSelected:selection.noiseSelected,...(selection.noiseActive&&noiseArea?.layerId!==undefined?{noiseLayerId:noiseArea.layerId}:{}),...(pendingPosition?{}:{beat:anchorBeat!==undefined?beat(anchorBeat):(selectedRange?.start??noteAnchor??playheadBeat())}),lineIndex,layer:selection.eventLayer??session.eventLayer??0,...(selectedRange?{range:selectedRange,...(range&&explicitRange===true?{explicitRange:true}:{})}:{}),...(target==='motion'?{motionMode:'sample-all-local'}:{})});
  return {original,session,collaboration:session.collaboration,revision:session.collaboration?.revision,view:executionView(editor),selection:freeze(selection),context,signature:JSON.stringify(baseline),compiled,...(pendingPosition?{pendingPosition}:{})};
 }
 export function executionIsCurrent(editor,snapshot){try{return editor.session===snapshot.session&&editor.session.chart===snapshot.original&&editor.session.collaboration===snapshot.collaboration&&editor.session.collaboration?.revision===snapshot.revision&&executionView(editor)===snapshot.view&&JSON.stringify(captureAll(editor))===snapshot.signature;}catch{return false;}}
